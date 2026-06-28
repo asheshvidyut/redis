@@ -3598,9 +3598,8 @@ static void zrangeReplyBuildContiguous(client *c, int withscores,
         ZRANGE_ITER_NEXT(it);
     }
 
-    sdssetlen(buf, (size_t)(p - buf));
-    buf[(size_t)(p - buf)] = '\0';
-    addReplySds(c, buf);
+    addReplyProto(c, buf, (size_t)(p - buf));
+    sdsfree(buf);
 }
 
 /* This command implements ZRANGE, ZREVRANGE. */
