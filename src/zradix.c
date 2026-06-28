@@ -73,6 +73,24 @@ static zradixNode *newNode(void) {
     return n;
 }
 
+static inline unsigned char *getNodePrefix(zradixNode *n) {
+    return n->prefixlen <= 20 ? n->prefix.buf : n->prefix.ptr;
+}
+
+static inline void setNodePrefix(zradixNode *n, const unsigned char *p, int len) {
+    if (n->prefixlen > 20) zfree(n->prefix.ptr);
+    n->prefixlen = len;
+    if (len <= 20) {
+        if (len > 0 && p) memcpy(n->prefix.buf, p, len);
+    } else {
+        n->prefix.ptr = dupBytes(p, len);
+    }
+}
+
+static inline void freeNodePrefix(zradixNode *n) {
+    if (n->prefixlen > 20) zfree(n->prefix.ptr);
+}
+
 /* --------------------------------------------------------------------------
  * Edge management: a compact array of child pointers kept sorted by label,
  * where a child's label is children[i]->prefix[0] (labels are not stored
@@ -82,10 +100,17 @@ static zradixNode *newNode(void) {
 
 /* First index whose child label (prefix[0]) is >= 'label'. */
 static int edgeLowerBound(zradixNode *n, unsigned char label) {
-    int lo = 0, hi = n->numedges;
+    int hi = n->numedges;
+    if (hi <= 4) {
+        for (int i = 0; i < hi; i++) {
+            if (getNodePrefix(n->children[i])[0] >= label) return i;
+        }
+        return hi;
+    }
+    int lo = 0;
     while (lo < hi) {
         int mid = (lo + hi) >> 1;
-        if (n->children[mid]->prefix[0] < label) lo = mid + 1;
+        if (getNodePrefix(n->children[mid])[0] < label) lo = mid + 1;
         else hi = mid;
     }
     return lo;
@@ -94,7 +119,7 @@ static int edgeLowerBound(zradixNode *n, unsigned char label) {
 static zradixNode *getEdge(zradixNode *n, unsigned char label, int *idxout) {
     int i = edgeLowerBound(n, label);
     if (idxout) *idxout = i;
-    if (i < n->numedges && n->children[i]->prefix[0] == label)
+    if (i < n->numedges && getNodePrefix(n->children[i])[0] == label)
         return n->children[i];
     return NULL;
 }
@@ -210,7 +235,7 @@ static void freeNodeRec(zradixNode *n) {
     for (int i = 0; i < n->numedges; i++)
         freeNodeRec(n->children[i]);
     zfree(n->children);
-    zfree(n->prefix);
+    freeNodePrefix(n);
     zfree(n);
 }
 
@@ -224,7 +249,7 @@ void zradixFree(zradix *t) {
  * and the child nodes/edges it pointed to must already have been handled. */
 static void freeNodeShell(zradixNode *n) {
     zfree(n->children);
-    zfree(n->prefix);
+    freeNodePrefix(n);
     zfree(n);
 }
 
@@ -234,10 +259,9 @@ static void freeNodeShell(zradixNode *n) {
 
 static void shrinkPrefixFront(zradixNode *n, int cut) {
     int nl = n->prefixlen - cut;
-    unsigned char *np = dupBytes(n->prefix + cut, nl);
-    zfree(n->prefix);
-    n->prefix = np;
-    n->prefixlen = nl;
+    unsigned char *np = dupBytes(getNodePrefix(n) + cut, nl);
+    setNodePrefix(n, np, nl);
+    zfree(np);
 }
 
 /* In-order leaf immediately before the subtree rooted at edges[idx] of n,
@@ -300,8 +324,7 @@ static void rInsert(zradixNode *n, const unsigned char *search, int slen,
         nn->minLeaf = leaf;
         nn->maxLeaf = leaf;
         nn->leavesInSubtree = 1;
-        nn->prefix = dupBytes(search, slen);
-        nn->prefixlen = slen;
+        setNodePrefix(nn, search, slen);
         addEdge(n, search[0], nn);
         n->leavesInSubtree++;
         *added = 1;
@@ -309,7 +332,7 @@ static void rInsert(zradixNode *n, const unsigned char *search, int slen,
         return;
     }
 
-    int cp = longestPrefix(search, slen, child->prefix, child->prefixlen);
+    int cp = longestPrefix(search, slen, getNodePrefix(child), child->prefixlen);
     if (cp == child->prefixlen) {
         /* Whole child prefix matched: descend with refined bounds. */
         zradixLeaf *p = leftBoundary(n, idx, pred);
@@ -324,11 +347,10 @@ static void rInsert(zradixNode *n, const unsigned char *search, int slen,
      * node's subtree are the same as those around the old child. */
     zradixLeaf *pSplit = leftBoundary(n, idx, pred);
     zradixLeaf *sSplit = rightBoundary(n, idx, succ);
-    unsigned char childLabel = child->prefix[cp];
+    unsigned char childLabel = getNodePrefix(child)[cp];
 
     zradixNode *splitNode = newNode();
-    splitNode->prefix = dupBytes(search, cp);
-    splitNode->prefixlen = cp;
+    setNodePrefix(splitNode, search, cp);
     replaceEdge(n, search[0], splitNode);
 
     /* Re-attach the existing child under the split node (its leaves and their
@@ -351,8 +373,7 @@ static void rInsert(zradixNode *n, const unsigned char *search, int slen,
         nn->minLeaf = leaf;
         nn->maxLeaf = leaf;
         nn->leavesInSubtree = 1;
-        nn->prefix = dupBytes(s2, s2len);
-        nn->prefixlen = s2len;
+        setNodePrefix(nn, s2, s2len);
         addEdge(splitNode, s2[0], nn);
         if (s2[0] < childLabel)
             spliceLeaf(leaf, pSplit, child->minLeaf);
@@ -380,22 +401,21 @@ int zradixInsert(zradix *t, const unsigned char *k, int klen, zradixLeaf *leaf) 
 /* Collapse a node that has no leaf and exactly one edge into that child. */
 static void mergeChild(zradixNode *n) {
     zradixNode *child = n->children[0];
-
     int nl = n->prefixlen + child->prefixlen;
-    unsigned char *np = nl ? zmalloc(nl) : NULL;
-    if (n->prefixlen) memcpy(np, n->prefix, n->prefixlen);
-    if (child->prefixlen) memcpy(np + n->prefixlen, child->prefix, child->prefixlen);
-    zfree(n->prefix);
-    n->prefix = np;
-    n->prefixlen = nl;
-
+    unsigned char *np = nl > 0 ? zmalloc(nl) : NULL;
+    if (n->prefixlen) memcpy(np, getNodePrefix(n), n->prefixlen);
+    if (child->prefixlen) memcpy(np + n->prefixlen, getNodePrefix(child), child->prefixlen);
+    setNodePrefix(n, np, nl);
+    if (np) zfree(np);
+    
     n->leaf = child->leaf;
     zfree(n->children);
-    n->children = child->children;            /* adopt grandchildren */
+    n->children = child->children;
     n->numedges = child->numedges;
-
-    zfree(child->prefix);
-    zfree(child);                  /* leaf + children adopted, free shell only */
+    
+    child->numedges = 0;
+    child->children = NULL;
+    freeNodeShell(child);
 
     computeLinks(n);
 }
@@ -418,7 +438,7 @@ static zradixLeaf *rDetach(zradix *t, zradixNode *n,
     unsigned char label = search[0];
     int idx;
     zradixNode *child = getEdge(n, label, &idx);
-    if (child == NULL || !hasPrefix(search, slen, child->prefix, child->prefixlen))
+    if (child == NULL || !hasPrefix(search, slen, getNodePrefix(child), child->prefixlen))
         return NULL;
 
     zradixLeaf *leaf = rDetach(t, child, search + child->prefixlen,
@@ -484,7 +504,7 @@ zradixLeaf *zradixLeafAtIndex(zradix *t, unsigned long idx) {
 static size_t allocSizeRec(zradixNode *n) {
     if (n == NULL) return 0;
     size_t size = sizeof(zradixNode);
-    if (n->prefixlen) size += n->prefixlen;
+    if (n->prefixlen > 20) size += n->prefixlen;
     if (n->numedges) size += (size_t)n->numedges * sizeof(zradixNode *);
     if (n->leaf != NULL)
         size += sizeof(zradixLeaf) + sdsAllocSize(n->leaf->member);

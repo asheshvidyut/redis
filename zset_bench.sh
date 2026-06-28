@@ -23,7 +23,7 @@
 set -uo pipefail
 
 REDIS_DIR="${REDIS_DIR:-$(cd "$(dirname "$0")" && pwd)}"
-WORDS_LIMIT="${WORDS_LIMIT:-0}"
+WORDS_LIMIT="${WORDS_LIMIT:-1000000}"
 INT_COUNT="${INT_COUNT:-1000000}"
 PORT_SKIP="${PORT_SKIP:-7901}"
 PORT_RADIX="${PORT_RADIX:-7902}"
@@ -31,12 +31,13 @@ WORDS_URL="https://raw.githubusercontent.com/asheshvidyut/words/refs/heads/main/
 
 SERVER="$REDIS_DIR/src/redis-server"
 CLI="$REDIS_DIR/src/redis-cli"
-BENCH="$REDIS_DIR/src/redis-benchmark"
+BENCH="$HOME/bin/memtier_benchmark"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/zsetbench.XXXXXX")"
 
-for bin in "$SERVER" "$CLI" "$BENCH"; do
+for bin in "$SERVER" "$CLI"; do
   [ -x "$bin" ] || { echo "ERROR: not found/executable: $bin (run 'make' in $REDIS_DIR)"; exit 1; }
 done
+command -v "$BENCH" >/dev/null || { echo "ERROR: not found: $BENCH (please install it)"; exit 1; }
 
 cleanup() {
   "$CLI" -p "$PORT_SKIP"  shutdown nosave 2>/dev/null
@@ -47,7 +48,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rps() { grep -oE '[0-9]+\.[0-9]+ requests per second' | tail -1 | grep -oE '^[0-9.]+'; }
+rps() { awk '/^Totals/{print $2}'; }
 now() { python3 -c 'import time;print(time.time())'; }
 
 # ---- build datasets (one ZADD command per line, for redis-cli --pipe) --------
@@ -60,9 +61,20 @@ if ! curl -fsSL "$WORDS_URL" -o "$WORDS_RAW"; then
   echo "ERROR: failed to download $WORDS_URL"; exit 1
 fi
 # random score per word; skip blank lines; optional limit
-awk -v lim="$WORDS_LIMIT" 'BEGIN{srand(1)} NF>0 {
-  printf "ZADD words %d %s\n", int(rand()*1000000), $1
-  if (lim>0 && ++n>=lim) exit
+awk -v lim="$WORDS_LIMIT" '
+BEGIN{srand(1)}
+NF>0 { sub(/\r$/, "", $1); words[++count] = $1 }
+END {
+  n = 0
+  for (cycle = 0; ; cycle++) {
+    for (i = 1; i <= count; i++) {
+      member = words[i]
+      if (cycle > 0) member = member "-" cycle
+      printf "ZADD words %d %s\n", int(rand()*1000000), member
+      if (lim>0 && ++n >= lim) exit
+      if (lim==0 && cycle==0 && i==count) exit
+    }
+  }
 }' "$WORDS_RAW" > "$WORDS_CMDS"
 WORDS_N=$(wc -l < "$WORDS_CMDS" | tr -d ' ')
 
@@ -93,11 +105,11 @@ run_cell() {
       "$card" "$(echo "$t1-$t0" | bc -l)" "$(echo "($card)/($t1-$t0)" | bc)"
   printf "  MEMORY USAGE     : %s bytes (%.1f B/member)\n" "$mem" "$(echo "scale=2;$mem/$card" | bc -l)"
   printf "  used_memory      : %.1f MB\n" "$(echo "scale=2;$used/1048576" | bc -l)"
-  printf "  ZADD (steady)    : %s rps\n" "$("$BENCH" -p "$port" -n 300000 -r 10000000 -P 16 -q ZADD bz __rand_int__ int:__rand_int__ | rps)"
-  printf "  ZRANGE 0 99      : %s rps\n" "$("$BENCH" -p "$port" -n 300000 -P 16 -q ZRANGE "$key" 0 99 | rps)"
-  printf "  ZREVRANGE 0 99   : %s rps\n" "$("$BENCH" -p "$port" -n 300000 -P 16 -q ZREVRANGE "$key" 0 99 | rps)"
-  printf "  ZRANGE 0 999     : %s rps\n" "$("$BENCH" -p "$port" -n 100000 -P 16 -q ZRANGE "$key" 0 999 | rps)"
-  printf "  ZRANGE 0 999 WS  : %s rps\n" "$("$BENCH" -p "$port" -n 100000 -P 16 -q ZRANGE "$key" 0 999 WITHSCORES | rps)"
+  printf "  ZADD (steady)    : %s rps\n" "$("$BENCH" -p "$port" -t 4 -c 50 --pipeline=16 --requests=1500 --key-minimum=1 --key-maximum=10000000 --key-pattern=R:R --command="ZADD bz __key__ int:__key__" --command-ratio=1 --hide-histogram | rps)"
+  printf "  ZRANGE 0 99      : %s rps\n" "$("$BENCH" -p "$port" -t 4 -c 50 --pipeline=16 --requests=1500 --command="ZRANGE $key 0 99" --command-ratio=1 --hide-histogram | rps)"
+  printf "  ZREVRANGE 0 99   : %s rps\n" "$("$BENCH" -p "$port" -t 4 -c 50 --pipeline=16 --requests=1500 --command="ZREVRANGE $key 0 99" --command-ratio=1 --hide-histogram | rps)"
+  printf "  ZRANGE 0 999     : %s rps\n" "$("$BENCH" -p "$port" -t 4 -c 50 --pipeline=16 --requests=500 --command="ZRANGE $key 0 999" --command-ratio=1 --hide-histogram | rps)"
+  printf "  ZRANGE 0 999 WS  : %s rps\n" "$("$BENCH" -p "$port" -t 4 -c 50 --pipeline=16 --requests=500 --command="ZRANGE $key 0 999 WITHSCORES" --command-ratio=1 --hide-histogram | rps)"
 
   "$CLI" -p "$port" zrange "$key" 0 -1 withscores > "$dump"
   "$CLI" -p "$port" shutdown nosave 2>/dev/null

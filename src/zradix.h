@@ -44,13 +44,12 @@ typedef struct zradixNode {
     zradixLeaf *minLeaf;       /* smallest leaf in subtree */
     zradixLeaf *maxLeaf;       /* largest leaf in subtree */
     long leavesInSubtree;      /* number of leaves under this node */
-    unsigned char *prefix;     /* owned prefix bytes (NULL/len 0 for root) */
-    int prefixlen;
-    int numedges;              /* number of children (== popcount(bitmap)) */
-    /* 256-bit child presence map (bit c set => child labeled c exists) for
-     * O(1) lookup via a popcount-rank, paired with a packed children[] array
-     * in ascending label order. Memory is traded for lookup speed here. */
-    uint64_t bitmap[4];
+    uint16_t numedges;         /* number of children */
+    uint16_t prefixlen;
+    union {
+        unsigned char *ptr;
+        unsigned char buf[20];
+    } prefix;
     struct zradixNode **children;
 } zradixNode;
 
