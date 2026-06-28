@@ -43,14 +43,17 @@ typedef struct zradixNode {
     zradixLeaf *leaf;          /* leaf stored exactly at this node, or NULL */
     zradixLeaf *minLeaf;       /* smallest leaf in subtree */
     zradixLeaf *maxLeaf;       /* largest leaf in subtree */
-    long leavesInSubtree;      /* number of leaves under this node */
+    uint32_t leavesInSubtree;  /* number of leaves under this node */
     uint16_t numedges;         /* number of children */
     uint16_t prefixlen;
     union {
         unsigned char *ptr;
-        unsigned char buf[20];
+        unsigned char buf[16];
     } prefix;
-    struct zradixNode **children;
+    union {
+        struct zradixNode *inline_edges[2];
+        struct zradixNode **ext_edges;
+    } edges;
 } zradixNode;
 
 typedef struct zradix {
