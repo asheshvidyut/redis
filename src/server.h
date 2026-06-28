@@ -1718,6 +1718,8 @@ typedef struct zskiplist {
 typedef struct zset {
     dict *dict;
     zskiplist *zsl;
+    void *radix;    /* zradix* ordered structure when REDIS_ZSET_RADIX is on,
+                       NULL otherwise (then zsl is the ordered structure). */
 } zset;
 
 typedef struct clientBufferLimitsConfig {
@@ -2976,6 +2978,7 @@ extern dictType objectKeyHeapPointerValueDictType;
 extern dictType setDictType;
 extern dictType BenchmarkDictType;
 extern dictType zsetDictType;
+extern dictType zsetRadixDictType;
 extern dictType dbDictType;
 extern double R_Zero, R_PosInf, R_NegInf, R_Nan;
 extern dictType hashDictType;

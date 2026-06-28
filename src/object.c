@@ -15,6 +15,7 @@
 #include "functions.h"
 #include "intset.h"  /* Compact integer set structure */
 #include "cluster_asm.h"
+#include "zradix.h"
 #include <math.h>
 #include <ctype.h>
 
@@ -493,8 +494,15 @@ robj *createZsetObject(void) {
     zset *zs = zmalloc(sizeof(*zs));
     robj *o;
 
-    zs->dict = dictCreate(&zsetDictType);
-    zs->zsl = zslCreate();
+    if (zsetRadixEnabled()) {
+        zs->dict = dictCreate(&zsetRadixDictType);
+        zs->zsl = NULL;
+        zs->radix = zradixNew();
+    } else {
+        zs->dict = dictCreate(&zsetDictType);
+        zs->zsl = zslCreate();
+        zs->radix = NULL;
+    }
     o = createObject(OBJ_ZSET,zs);
     o->encoding = OBJ_ENCODING_SKIPLIST;
     return o;
@@ -561,7 +569,10 @@ void freeZsetObject(robj *o) {
     case OBJ_ENCODING_SKIPLIST:
         zs = o->ptr;
         dictRelease(zs->dict);
-        zslFree(zs->zsl);
+        if (zs->radix)
+            zradixFree(zs->radix);  /* frees leaves and their members */
+        else
+            zslFree(zs->zsl);
         zfree(zs);
         break;
     case OBJ_ENCODING_LISTPACK:
@@ -707,15 +718,19 @@ void dismissZsetObject(robj *o, size_t size_hint) {
     if (o->encoding == OBJ_ENCODING_SKIPLIST) {
         zset *zs = o->ptr;
         zskiplist *zsl = zs->zsl;
-        serverAssert(zsl->length != 0);
-        /* We iterate all nodes only when average member size is bigger than a
-         * page size, and there's a high chance we'll actually dismiss something. */
-        if (size_hint / zsl->length >= server.page_size) {
-            zskiplistNode *zn = zsl->header->level[0].forward;
-            while (zn != NULL) {
-                zskiplistNode *next = zn->level[0].forward;
-                dismissMemory(zn, 0);
-                zn = next;
+        /* The radix-backed zset has no skiplist nodes to walk; only the dict
+         * hash table memory below is dismissed. */
+        if (zsl != NULL) {
+            serverAssert(zsl->length != 0);
+            /* We iterate all nodes only when average member size is bigger than a
+             * page size, and there's a high chance we'll actually dismiss something. */
+            if (size_hint / zsl->length >= server.page_size) {
+                zskiplistNode *zn = zsl->header->level[0].forward;
+                while (zn != NULL) {
+                    zskiplistNode *next = zn->level[0].forward;
+                    dismissMemory(zn, 0);
+                    zn = next;
+                }
             }
         }
 

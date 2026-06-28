@@ -43,6 +43,7 @@
 #include "fast_float_strtod.h"
 #include "server.h"
 #include "intset.h"  /* Compact integer set structure */
+#include "zradix.h"
 #include <math.h>
 
 #define ZSL_OFFSET_MAX_ELE  UINT16_MAX
@@ -61,6 +62,24 @@ dictType zsetDictType = {
     NULL,               /* allow to expand */
     .no_value = 1,      /* no values stored (only nodes) */
     .keyFromStoredKey = zslGetNodeElementForDict,  /* extract embedded sds from node */
+};
+
+/* dictType for the radix-backed zset: the stored key is a zradixLeaf* and the
+ * logical key is its member sds. The radix tree owns the leaf memory, so there
+ * is no key destructor here. */
+const void *zradixLeafMemberForDict(const void *leaf) {
+    return ((const zradixLeaf *)leaf)->member;
+}
+dictType zsetRadixDictType = {
+    dictSdsHash,        /* hash function */
+    NULL,               /* key dup */
+    NULL,               /* val dup */
+    dictSdsKeyCompare,  /* compares embedded sds by keyFromStoredKey */
+    NULL,               /* key destructor - radix tree owns the leaf memory */
+    NULL,               /* val destructor */
+    NULL,               /* allow to expand */
+    .no_value = 1,      /* no values stored (only leaves) */
+    .keyFromStoredKey = zradixLeafMemberForDict,  /* extract member sds from leaf */
 };
 
 /*-----------------------------------------------------------------------------
@@ -1382,7 +1401,8 @@ unsigned long zsetLength(const robj *zobj) {
     if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
         length = zzlLength(zobj->ptr);
     } else if (zobj->encoding == OBJ_ENCODING_SKIPLIST) {
-        length = ((const zset*)zobj->ptr)->zsl->length;
+        const zset *zs = zobj->ptr;
+        length = zs->radix ? ((const zradix*)zs->radix)->size : zs->zsl->length;
     } else {
         serverPanic("Unknown sorted set encoding");
     }
@@ -1395,9 +1415,11 @@ size_t zsetAllocSize(const robj *o) {
     if (o->encoding == OBJ_ENCODING_LISTPACK) {
         size = lpBytes(o->ptr);
     } else if (o->encoding == OBJ_ENCODING_SKIPLIST) {
-        dict *d = ((zset*)o->ptr)->dict;
-        zskiplist *zsl = ((zset*)o->ptr)->zsl;
-        size = sizeof(zset) + zslAllocSize(zsl) +
+        zset *zs = o->ptr;
+        dict *d = zs->dict;
+        size_t ordered = zs->radix ? zradixAllocSize(zs->radix)
+                                   : zslAllocSize(zs->zsl);
+        size = sizeof(zset) + ordered +
             sizeof(dict) + dictMemUsage(d);
     } else {
         serverPanic("Unknown sorted set encoding");
@@ -1414,7 +1436,10 @@ size_t zsetAllocSize(const robj *o) {
  * If the hints are not known, and underestimation or 0 is suitable. 
  * We should never pass a negative value because it will convert to a very large unsigned number. */
 robj *zsetTypeCreate(size_t size_hint, size_t val_len_hint) {
-    if (size_hint <= server.zset_max_listpack_entries &&
+    /* In radix mode skip the listpack encoding entirely so the radix-backed
+     * skiplist representation is used from the first element. */
+    if (!zsetRadixEnabled() &&
+        size_hint <= server.zset_max_listpack_entries &&
         val_len_hint <= server.zset_max_listpack_value)
     {
         return createZsetListpackObject();
@@ -1680,6 +1705,70 @@ int zsetAdd(robj *zobj, double score, sds ele, int in_flags, int *out_flags, dou
         dictEntry *de;
         dictEntryLink bucket, link;
 
+        /* Radix-backed ordered structure (REDIS_ZSET_RADIX). The dict still
+         * maps member -> leaf for O(1) existence/score lookups; ordering lives
+         * in the radix tree keyed by (encoded score || member). */
+        if (zs->radix) {
+            zradix *rt = zs->radix;
+            unsigned char sbuf[256];
+
+            link = dictFindLink(zs->dict, ele, &bucket);
+            if (link != NULL) {
+                zradixLeaf *leaf = dictGetKey(*link);
+
+                /* NX? Return, same element already exists. */
+                if (nx) {
+                    *out_flags |= ZADD_OUT_NOP;
+                    return 1;
+                }
+                curscore = leaf->score;
+                if (incr) {
+                    score += curscore;
+                    if (isnan(score)) {
+                        *out_flags |= ZADD_OUT_NAN;
+                        return 0;
+                    }
+                }
+                if ((lt && score >= curscore) || (gt && score <= curscore)) {
+                    *out_flags |= ZADD_OUT_NOP;
+                    return 1;
+                }
+                if (newscore) *newscore = score;
+
+                /* Re-key in the radix when the score changes: detach the leaf
+                 * under its old key and re-insert it under the new key. The
+                 * dict entry keeps pointing at the same leaf. */
+                if (score != curscore) {
+                    size_t mlen = sdslen(leaf->member);
+                    unsigned char *kb = (8 + mlen <= sizeof(sbuf)) ? sbuf : zmalloc(8 + mlen);
+                    int klen = zradixEncodeKey(kb, curscore, leaf->member, mlen);
+                    zradixLeaf *det = zradixDetach(rt, kb, klen);
+                    serverAssert(det == leaf);
+                    leaf->score = score;
+                    leaf->next = leaf->prev = NULL;
+                    klen = zradixEncodeKey(kb, score, leaf->member, mlen);
+                    zradixInsert(rt, kb, klen, leaf);
+                    if (kb != sbuf) zfree(kb);
+                    *out_flags |= ZADD_OUT_UPDATED;
+                }
+                return 1;
+            } else if (!xx) {
+                size_t mlen = sdslen(ele);
+                zradixLeaf *leaf = zradixNewLeaf(ele, mlen, score);
+                unsigned char *kb = (8 + mlen <= sizeof(sbuf)) ? sbuf : zmalloc(8 + mlen);
+                int klen = zradixEncodeKey(kb, score, leaf->member, mlen);
+                zradixInsert(rt, kb, klen, leaf);
+                if (kb != sbuf) zfree(kb);
+                dictSetKeyAtLink(zs->dict, leaf, &bucket, 1);
+                *out_flags |= ZADD_OUT_ADDED;
+                if (newscore) *newscore = score;
+                return 1;
+            } else {
+                *out_flags |= ZADD_OUT_NOP;
+                return 1;
+            }
+        }
+
         /* Use dictFindLink to find the element and get the bucket for potential insertion.
          * This avoids a second lookup in dictAdd() if the element doesn't exist. */
         link = dictFindLink(zs->dict, ele, &bucket);
@@ -1784,6 +1873,23 @@ int zsetDel(robj *zobj, sds ele) {
         }
     } else if (zobj->encoding == OBJ_ENCODING_SKIPLIST) {
         zset *zs = zobj->ptr;
+        if (zs->radix) {
+            dictEntry *de = dictUnlink(zs->dict, ele);
+            if (de != NULL) {
+                zradixLeaf *leaf = dictGetKey(de);
+                dictFreeUnlinkedEntry(zs->dict, de);
+                unsigned char sbuf[256];
+                size_t mlen = sdslen(leaf->member);
+                unsigned char *kb = (8 + mlen <= sizeof(sbuf)) ? sbuf : zmalloc(8 + mlen);
+                int klen = zradixEncodeKey(kb, leaf->score, leaf->member, mlen);
+                zradixLeaf *det = zradixDetach(zs->radix, kb, klen);
+                if (kb != sbuf) zfree(kb);
+                serverAssert(det == leaf);
+                zfree(leaf);   /* embedded member freed with the leaf */
+                return 1;
+            }
+            return 0;
+        }
         if (zsetRemoveFromSkiplist(zs, ele)) {
             return 1;
         }
@@ -3393,6 +3499,81 @@ static void zrangeResultHandlerDestinationKeySet (zrange_result_handler *handler
     handler->dstkey = dstkey;
 }
 
+/* Build the element body of a ZRANGE/ZREVRANGE client reply into a single
+ * preallocated buffer and emit it with one addReplyProto, instead of issuing
+ * O(elements) addReply* calls. The outer array header is emitted separately by
+ * beginResultEmission. Works for both backends: 'head' is the first element,
+ * 'radix' selects zradixLeaf* (1) vs zskiplistNode* (0), 'reverse' picks the
+ * walk direction, 'n' is the element count.
+ *
+ * Handles WITHSCORES for RESP2 (flat array of bulk strings: member, score, ...)
+ * and RESP3 (nested [member, <double>] pairs). The member/score bytes are still
+ * copied into the buffer (a reply must be serialized), but the per-element call
+ * and bookkeeping overhead of the addReplyBulk and addReplyDouble helpers is
+ * removed. */
+#define ZRANGE_ITER_NEXT(it) \
+    (it = radix ? (reverse ? (void*)((zradixLeaf*)(it))->prev \
+                           : (void*)((zradixLeaf*)(it))->next) \
+                : (reverse ? (void*)((zskiplistNode*)(it))->backward \
+                           : (void*)((zskiplistNode*)(it))->level[0].forward))
+
+static void zrangeReplyBuildContiguous(client *c, int withscores,
+    void *head, int radix, int reverse, long n)
+{
+    const int resp3 = (c->resp > 2);
+
+    /* Pass 1: size the buffer (exact when !withscores; an upper bound that
+     * reserves MAX_D2STRING_CHARS per score otherwise). */
+    size_t cap = 0;
+    void *it = head;
+    for (long i = 0; i < n; i++) {
+        sds m = radix ? ((zradixLeaf*)it)->member
+                      : zslGetNodeElement((zskiplistNode*)it);
+        size_t mlen = sdslen(m);
+        size_t d = 1, v = mlen; while (v >= 10) { v /= 10; d++; }
+        cap += 1 + d + 2 + mlen + 2;                 /* $<len>\r\n member \r\n */
+        if (withscores) cap += MAX_D2STRING_CHARS + 16; /* score (+ "*2\r\n") */
+        ZRANGE_ITER_NEXT(it);
+    }
+
+    sds buf = sdsnewlen(NULL, cap);
+    char *p = buf;
+    it = head;
+    for (long i = 0; i < n; i++) {
+        sds m; double score;
+        if (radix) { zradixLeaf *l = it; m = l->member; score = l->score; }
+        else { zskiplistNode *ln = it; m = zslGetNodeElement(ln); score = ln->score; }
+        size_t mlen = sdslen(m);
+
+        if (withscores && resp3) { *p++ = '*'; *p++ = '2'; *p++ = '\r'; *p++ = '\n'; }
+        *p++ = '$';
+        p += ll2string(p, 24, (long long)mlen);
+        *p++ = '\r'; *p++ = '\n';
+        memcpy(p, m, mlen); p += mlen;
+        *p++ = '\r'; *p++ = '\n';
+
+        if (withscores) {
+            if (resp3) {
+                *p++ = ',';
+                p += d2string(p, MAX_D2STRING_CHARS, score);
+                *p++ = '\r'; *p++ = '\n';
+            } else {
+                char sb[MAX_D2STRING_CHARS];
+                int sl = d2string(sb, sizeof(sb), score);
+                *p++ = '$';
+                p += ll2string(p, 24, (long long)sl);
+                *p++ = '\r'; *p++ = '\n';
+                memcpy(p, sb, sl); p += sl;
+                *p++ = '\r'; *p++ = '\n';
+            }
+        }
+        ZRANGE_ITER_NEXT(it);
+    }
+
+    addReplyProto(c, buf, (size_t)(p - buf));
+    sdsfree(buf);
+}
+
 /* This command implements ZRANGE, ZREVRANGE. */
 void genericZrangebyrankCommand(zrange_result_handler *handler,
     robj *zobj, long start, long end, int withscores, int reverse) {
@@ -3458,6 +3639,42 @@ void genericZrangebyrankCommand(zrange_result_handler *handler,
 
     } else if (zobj->encoding == OBJ_ENCODING_SKIPLIST) {
         zset *zs = zobj->ptr;
+
+        if (zs->radix) {
+            zradix *rt = zs->radix;
+            zradixLeaf *leaf;
+
+            /* start/end are normalized ascending ranks. For reverse we begin at
+             * the (llen-1-start)-th ascending leaf and walk backwards. */
+            if (reverse) {
+                leaf = (start == 0) ? rt->root->maxLeaf
+                                    : zradixLeafAtIndex(rt, llen - 1 - start);
+            } else {
+                leaf = (start == 0) ? rt->root->minLeaf
+                                    : zradixLeafAtIndex(rt, start);
+            }
+
+            /* Single-buffer fast path for client replies (the outer array
+             * header is already emitted by beginResultEmission). */
+            if (handler->type == ZRANGE_CONSUMER_TYPE_CLIENT) {
+                zrangeReplyBuildContiguous(handler->client, handler->withscores,
+                                           leaf, 1, reverse, rangelen);
+                handler->finalizeResultEmission(handler, result_cardinality);
+                return;
+            }
+
+            /* Non-client (ZRANGESTORE) path: per-element handler. */
+            while (rangelen--) {
+                serverAssertWithInfo(c, zobj, leaf != NULL);
+                handler->emitResultFromCBuffer(handler, leaf->member,
+                                               sdslen(leaf->member), leaf->score);
+                leaf = reverse ? leaf->prev : leaf->next;
+            }
+
+            handler->finalizeResultEmission(handler, result_cardinality);
+            return;
+        }
+
         zskiplist *zsl = zs->zsl;
         zskiplistNode *ln;
 
@@ -3470,6 +3687,15 @@ void genericZrangebyrankCommand(zrange_result_handler *handler,
             ln = zsl->header->level[0].forward;
             if (start > 0)
                 ln = zslGetElementByRank(zsl,start+1);
+        }
+
+        /* Single-buffer fast path for client replies (same as the radix
+         * branch); the outer array header is already emitted. */
+        if (handler->type == ZRANGE_CONSUMER_TYPE_CLIENT) {
+            zrangeReplyBuildContiguous(handler->client, handler->withscores,
+                                       ln, 0, reverse, rangelen);
+            handler->finalizeResultEmission(handler, result_cardinality);
+            return;
         }
 
         while(rangelen--) {
