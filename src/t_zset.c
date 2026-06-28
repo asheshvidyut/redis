@@ -1487,8 +1487,15 @@ void zsetConvertAndExpand(robj *zobj, int encoding, unsigned long cap) {
             serverPanic("Unknown target encoding");
 
         zs = zmalloc(sizeof(*zs));
-        zs->dict = dictCreate(&zsetDictType);
-        zs->zsl = zslCreate();
+        if (zsetRadixEnabled()) {
+            zs->dict = dictCreate(&zsetRadixDictType);
+            zs->zsl = NULL;
+            zs->radix = zradixNew();
+        } else {
+            zs->dict = dictCreate(&zsetDictType);
+            zs->zsl = zslCreate();
+            zs->radix = NULL;
+        }
 
         /* Presize the dict to avoid rehashing */
         dictExpand(zs->dict, cap);
@@ -1507,9 +1514,20 @@ void zsetConvertAndExpand(robj *zobj, int encoding, unsigned long cap) {
             else
                 ele = sdsnewlen((char*)vstr,vlen);
 
-            node = zslInsert(zs->zsl,score,ele);
-            serverAssert(dictAdd(zs->dict, node, NULL) == DICT_OK);
-            sdsfree(ele); /* zslInsert copied it, we can free our copy */
+            if (zs->radix) {
+                size_t mlen = sdslen(ele);
+                zradixLeaf *leaf = zradixNewLeaf(ele, mlen, score);
+                unsigned char kb[256];
+                unsigned char *kb_ptr = (8 + mlen <= sizeof(kb)) ? kb : zmalloc(8 + mlen);
+                int klen = zradixEncodeKey(kb_ptr, score, leaf->member, mlen);
+                zradixInsert(zs->radix, kb_ptr, klen, leaf);
+                if (kb_ptr != kb) zfree(kb_ptr);
+                serverAssert(dictAdd(zs->dict, leaf, NULL) == DICT_OK);
+            } else {
+                node = zslInsert(zs->zsl,score,ele);
+                serverAssert(dictAdd(zs->dict, node, NULL) == DICT_OK);
+            }
+            sdsfree(ele); /* zradixNewLeaf/zslInsert copied it, we can free our copy */
             zzlNext(zl,&eptr,&sptr);
         }
 
@@ -1525,18 +1543,28 @@ void zsetConvertAndExpand(robj *zobj, int encoding, unsigned long cap) {
         /* Approach similar to zslFree(), since we want to free the skiplist at
          * the same time as creating the listpack. */
         zs = zobj->ptr;
-        dictRelease(zs->dict);
-        node = zs->zsl->header->level[0].forward;
-        zfree(zs->zsl->header);
+        
+        if (zs->radix) {
+            zradix *rt = zs->radix;
+            for (unsigned long i = 0; i < rt->size; i++) {
+                zradixLeaf *leaf = zradixLeafAtIndex(rt, i);
+                zl = zzlInsertAt(zl, NULL, (sds)leaf->member, leaf->score);
+            }
+            dictRelease(zs->dict);
+            zradixFree(rt);
+        } else {
+            dictRelease(zs->dict);
+            node = zs->zsl->header->level[0].forward;
+            zfree(zs->zsl->header);
 
-        while (node) {
-            zl = zzlInsertAt(zl,NULL,zslGetNodeElement(node),node->score);
-            next = node->level[0].forward;
-            zslFreeNode(zs->zsl, node);
-            node = next;
+            while (node) {
+                zl = zzlInsertAt(zl,NULL,zslGetNodeElement(node),node->score);
+                next = node->level[0].forward;
+                zslFreeNode(zs->zsl, node);
+                node = next;
+            }
+            zfree(zs->zsl);
         }
-
-        zfree(zs->zsl);
         zfree(zs);
         zobj->ptr = zl;
         zobj->encoding = OBJ_ENCODING_LISTPACK;
