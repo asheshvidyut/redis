@@ -3675,10 +3675,10 @@ void genericZrangebyrankCommand(zrange_result_handler *handler,
             /* start/end are normalized ascending ranks. For reverse we begin at
              * the (llen-1-start)-th ascending leaf and walk backwards. */
             if (reverse) {
-                leaf = (start == 0) ? rt->root->maxLeaf
+                leaf = (start == 0) ? zradixMaxLeaf(rt)
                                     : zradixLeafAtIndex(rt, llen - 1 - start);
             } else {
-                leaf = (start == 0) ? rt->root->minLeaf
+                leaf = (start == 0) ? zradixMinLeaf(rt)
                                     : zradixLeafAtIndex(rt, start);
             }
 
